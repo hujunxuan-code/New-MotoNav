@@ -32,13 +32,6 @@ struct DeviceConnectionCard: View {
                             .lineLimit(1)
                     }
                     .padding(.top, 2)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("设备电量").font(.caption2).foregroundColor(AppTheme.sub)
-                        Text(ble.screenBattery.map { "\($0)%" } ?? "—")
-                            .font(.subheadline.weight(.semibold).monospacedDigit())
-                            .foregroundColor(AppTheme.text)
-                    }
-                    .padding(.top, 4)
                     GlassChip(
                         title: ble.isReady ? "断开" : "连接",
                         icon: ble.isReady ? "bolt.slash" : "bolt.fill",

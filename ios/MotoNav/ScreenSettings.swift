@@ -4,8 +4,11 @@ import SwiftUI
 /// 显示与地图 / 按键与电源 / 开机设置 / 音乐控制 / G 仪表与校准 / 连接管理（连接管理入口由 ContentView 提供）。
 enum ScreenSettingGroup: String, Identifiable, CaseIterable {
     case display, keysPower, boot, music, gauge, connection
-    var id: String { rawValue }
+    /// 圆屏页只保留「连接管理」：其余五组（显示与地图 / 按键与电源 / 开机设置 /
+    /// 音乐控制 / G 仪表与校准）的入口从列表里撤掉。分支与页面代码保留，
+    /// 需要恢复某一组时把它加回这个数组即可。
     static var allCases: [ScreenSettingGroup] { [.connection] }
+    var id: String { rawValue }
     var title: String {
         switch self {
         case .display: return "显示与地图"
@@ -23,7 +26,7 @@ enum ScreenSettingGroup: String, Identifiable, CaseIterable {
         case .boot: return "开机动画 · 提示音"
         case .music: return "授权 · 歌词"
         case .gauge: return "实时仪表 · 安装校准"
-        case .connection: return "换屏 · 配对 · 时间"
+        case .connection: return "换屏 · 配对"
         }
     }
     var icon: String {
