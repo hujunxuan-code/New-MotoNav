@@ -553,6 +553,13 @@ final class MapFeeder: ObservableObject {
     ///
     /// 每次进入全览都重推一张：固件侧已做整图缓存，重复请求在圆屏上是瞬时的。
     /// 只防两件事——拼图未完成（15 秒自愈）、上一块还在传（bulkPending）。
+    /// 兼容重载：旧版 BleLink 用 `setOverview(on:seq:)` 调用（带标签），
+    /// 新版用 `setOverview(_:seq:)`（不带标签）。两种写法都接受，避免跨文件签名不匹配
+    /// 把整个包编译挂掉（2026-12-13 实测就踩过这一处）。
+    func setOverview(on flag: Bool, seq: Int) {
+        setOverview(flag, seq: seq)
+    }
+
     func setOverview(_ on: Bool, seq: Int) {
         overviewActive = on
         // 回执给固件：日志里的 NAV TXT[] 会把它印出来，用于确认 OV 通知是否真的送达。

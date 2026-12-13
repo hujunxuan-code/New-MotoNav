@@ -783,7 +783,7 @@ extension BleLink: CBCentralManagerDelegate, CBPeripheralDelegate {
             let f = s.split(separator: ",")
             let on = f.count >= 2 && f[1] == "1"
             let seq = f.count >= 3 ? (Int(f[2]) ?? 0) : 0
-            MapFeeder.shared.setOverview(on: on, seq: seq)
+            MapFeeder.shared.setOverview(on, seq: seq)
             return
         }
         let parts = s.split(separator: ",").map(String.init)
