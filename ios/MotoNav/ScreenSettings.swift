@@ -5,6 +5,7 @@ import SwiftUI
 enum ScreenSettingGroup: String, Identifiable, CaseIterable {
     case display, keysPower, boot, music, gauge, connection
     var id: String { rawValue }
+    static var allCases: [ScreenSettingGroup] { [.connection] }
     var title: String {
         switch self {
         case .display: return "显示与地图"
