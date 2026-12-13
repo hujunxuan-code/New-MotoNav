@@ -29,6 +29,9 @@ final class MapFeeder: ObservableObject {
     static let TYPE_ROUTE = 2
     static let TYPE_RASTER = 3
     static let TYPE_GHOST = 4
+    /// 全览概览图：与 TYPE_RASTER 同构的栅格包，但覆盖整条路线、分辨率随包围盒反算。
+    /// 单独用类型号，回执 "K,5,id" 与普通底图的 "K,3,id" 分开，互不干扰。
+    static let TYPE_OVERVIEW = 5
 
     static let SRC_AMAP = 3
     static let THEME_SAT = 10
@@ -98,6 +101,12 @@ final class MapFeeder: ObservableObject {
     private var renderingAvailable=true
     private var canCapture:Bool {renderingAvailable && UIApplication.shared.applicationState == .active}
     private var buildingMode: Bool { AmapCapturePolicy.supportsBuildings(Settings.shared.theme) && Settings.shared.mapSource == Self.SRC_AMAP && Settings.shared.buildings && BleLink.shared.buildingsSupported }
+
+    // MARK: - 全览概览图
+    /// 圆屏进入全览时（固件发 "OV,1"）置位：此后不再用 2.4 km 高精度块去覆盖概览画面。
+    private var overviewActive = false
+    private var overviewBuilding = false
+    private var overviewId = 0
 
 
     private var enabled: Bool { Settings.shared.mapOn }
@@ -528,6 +537,42 @@ final class MapFeeder: ObservableObject {
         BleLink.shared.sendBulk(type: chunkType, id: chunkId, data: wire)
     }
 
+    // MARK: - 全览概览图
+
+    /// 圆屏点地图切全览：固件通知 "OV,1"；回跟随："OV,0"。
+    /// 全览视野十几公里，2.4 km 的单块只占屏 15%×19%，所以由 App 拼一张覆盖整条
+    /// 路线的低精度图（沿线离线块降采样），一次一整块发过去。
+    func setOverview(_ on: Bool) {
+        overviewActive = on
+        if on { sendOverview() } else { sendChunk() }
+    }
+
+    private func sendOverview() {
+        guard enabled, let f = frame, let maps = offlineMaps, !overviewBuilding else { return }
+        let nodes = maps.plan.nodes
+        guard nodes.count >= 1 else { return }
+        let src = Settings.shared.mapSource, style = Settings.shared.theme
+        overviewBuilding = true
+        status = "正在拼接全览概览图…"
+        worker.async {
+            let result = MapOverview.build(frame: f, source: src, style: style, nodes: nodes,
+                read: { node in
+                    RouteMapCache.shared.read(frame: f, source: src, buildings: false, node: node, style: style)
+                },
+                shouldCancel: { false })
+            DispatchQueue.main.async {
+                self.overviewBuilding = false
+                guard let r = result, self.enabled, self.overviewActive else { return }
+                self.overviewId = (self.overviewId + 1) & 0xFF
+                self.chunkInfo = "全览概览图 #\(self.overviewId)：覆盖 \(String(format: "%.1f", r.span / 1000)) km、" +
+                    "\(r.blocks)/\(nodes.count) 块、\(r.mm) mm/px、\(r.bytes.count / 1024) KB"
+                MapPipelineTrace.event("overview-send", ["id": self.overviewId, "bytes": r.bytes.count,
+                    "mm": r.mm, "blocks": r.blocks, "missing": r.missing])
+                BleLink.shared.sendBulk(type: Self.TYPE_OVERVIEW, id: self.overviewId, data: r.bytes)
+            }
+        }
+    }
+
     // MARK: - 路线
 
     /// 每次收到导航信息时调用，路线变了（新规划 / 偏航重算）就重新发送。
@@ -715,5 +760,85 @@ final class MapTraceReport:ObservableObject {
             self.files=url.map{[$0]} ?? []
             self.status=url == nil ? "记录保存失败，请重试。":"记录已保存，仅含地图准备、传输与确认的时间和状态。"
         }
+    }
+}
+
+// MARK: - 全览概览图拼接
+
+/// 把沿线已离线的高精度块（1200² @ 2 m/px，每块 2.4 km 见方）拼接、降采样成一张
+/// 1200² 的低精度图，覆盖整条路线的包围盒。
+///
+/// 为什么必须这么做：圆屏全览是"整条路线装进一屏"，视野普遍 10 km 以上；而普通底图
+/// 单块固定 2.4 km，在屏上只占 15%×19%，其余全是底色——固件侧没有任何办法补出数据。
+/// 概览图把 mpp 从 2 m/px 抬到"包围盒边长 / 1200"，一屏就能看到全程主干路网。
+///
+/// 约束：帧头 mm 字段只有 14 位（bit15=调色板、bit14=楼块），所以 mm ≤ 16383，
+/// 单块最大覆盖 1200 × 16.383 m ≈ 19.7 km。超出时按 19.7 km 居中裁剪，两端留底色。
+enum MapOverview {
+    static let size = 1200
+    static let maxMM = 16383
+
+    struct Result {
+        let bytes: Data
+        let x0: Int, y0: Int, mm: Int
+        let span: Double        // 实际覆盖边长（米）
+        let blocks: Int         // 拼进去的块数
+        let missing: Int        // 读了但解不出来的块数
+    }
+
+    /// - nodes: 沿线节点（每 600 m 一个），每块覆盖 node ± 1200 m
+    /// - read: 按节点取缓存块（2 m/px，mm=2000）
+    static func build(frame: MapGeo.Frame, source: Int, style: Int, nodes: [RouteMapPlan.Node],
+                      read: (RouteMapPlan.Node) -> Data?, shouldCancel: () -> Bool) -> Result? {
+        guard let first = nodes.first else { return nil }
+        var minx = first.x - 1200, maxx = first.x + 1200
+        var miny = first.y - 1200, maxy = first.y + 1200
+        for n in nodes {
+            minx = min(minx, n.x - 1200); maxx = max(maxx, n.x + 1200)
+            miny = min(miny, n.y - 1200); maxy = max(maxy, n.y + 1200)
+        }
+        let bw = max(maxx - minx, 200.0), bh = max(maxy - miny, 200.0)
+        // 米/像素：按长边反算，向上取整到 1 m 精度，保证整条路线装得下
+        let spanRaw = max(bw, bh)
+        var mpp = max(2.0, spanRaw / Double(size))
+        if mpp * 1000 > Double(maxMM) { mpp = Double(maxMM) / 1000 }
+        let mm = Int((mpp * 1000).rounded())
+        let cx = (minx + maxx) * 0.5, cy = (miny + maxy) * 0.5
+        let x0 = Int((cx - mpp * Double(size) / 2).rounded())
+        let y0 = Int((cy + mpp * Double(size) / 2).rounded())
+
+        var buf = [UInt8](repeating: 0, count: size * size)
+        var blocks = 0, missing = 0
+        for n in nodes {
+            if shouldCancel() { return nil }
+            guard let data = read(n) else { missing += 1; continue }
+            guard let d = RasterPacket.decodeAny(data) else { missing += 1; continue }
+            let bmpp = Double(d.mm) / 1000          // 源块米/像素（正常 2.0）
+            let bx1 = Double(d.x0) + Double(d.w) * bmpp
+            let by1 = Double(d.y0) - Double(d.h) * bmpp
+            let gx0 = max(0, Int(((Double(d.x0) - Double(x0)) / mpp).rounded(.down)))
+            let gx1 = min(size - 1, Int(((bx1 - Double(x0)) / mpp).rounded(.up)))
+            let gy0 = max(0, Int(((Double(y0) - Double(d.y0)) / mpp).rounded(.down)))
+            let gy1 = min(size - 1, Int(((Double(y0) - by1) / mpp).rounded(.up)))
+            if gx1 < gx0 || gy1 < gy0 { continue }
+            blocks += 1
+            for gy in gy0...gy1 {
+                let wy = Double(y0) - (Double(gy) + 0.5) * mpp
+                var sy = Int(((Double(d.y0) - wy) / bmpp).rounded(.down))
+                if sy < 0 { sy = 0 } else if sy >= d.h { sy = d.h - 1 }
+                let srow = sy * d.w, trow = gy * size
+                for gx in gx0...gx1 {
+                    let wx = Double(x0) + (Double(gx) + 0.5) * mpp
+                    var sx = Int(((wx - Double(d.x0)) / bmpp).rounded(.down))
+                    if sx < 0 { sx = 0 } else if sx >= d.w { sx = d.w - 1 }
+                    let c = d.idx[srow + sx]
+                    // 0 = 透明/底色：不覆盖，块与块的重叠区由先画的块保留细节
+                    if c != 0 { buf[trow + gx] = c }
+                }
+            }
+        }
+        guard blocks > 0 else { return nil }
+        let bytes = MapGeo.encodeRaster(frameId: frame.id, x0: x0, y0: y0, w: size, h: size, mmPerPx: mm, idx: buf)
+        return Result(bytes: bytes, x0: x0, y0: y0, mm: mm, span: Double(size) * mpp, blocks: blocks, missing: missing)
     }
 }

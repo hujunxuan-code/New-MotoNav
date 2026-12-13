@@ -62,6 +62,37 @@ enum RasterPacket {
         }
         return Data(b)
     }
+    /// 概览包（大范围低精度）与普通栅格同构：16 字节头 + RLE，尺寸仍 1200²，
+    /// 区别只在 mm 是真实每像素**米**数（例如 10000 = 10 m/px），不再固定 2000。
+    /// 圆屏帧头里 mm 只占 14 位（bit15=调色板、bit14=楼块），所以上限 16383。
+    /// 这里刻意不做 mm==2000 的硬校验，也不参与 valid()——普通底图路径必须保持严格。
+    static func decodeAny(_ data: Data) -> (idx: [UInt8], w: Int, h: Int, mm: Int, x0: Int, y0: Int)? {
+        let b = [UInt8](data)
+        guard b.count >= 17 else { return nil }
+        let flags = u16(b, 14)
+        let x0 = i32(b, 2), y0 = i32(b, 6)
+        let w = u16(b, 10), h = u16(b, 12), mm = flags & 0x3FFF
+        guard w > 0, h > 0, mm > 0, w * h <= 480000 * 8 else { return nil }
+        let custom = flags & 0x8000 != 0
+        guard !custom || b.count >= 49 else { return nil }
+        let px = w * h
+        var out = [UInt8](repeating: 0, count: px)
+        var p = custom ? 48 : 16, k = 0
+        while p < b.count, k < px {
+            let v = b[p]; p += 1
+            var run = Int(v >> 4) + 1
+            if v >> 4 == 15 {
+                guard p < b.count else { return nil }
+                run += Int(b[p]); p += 1
+            }
+            if run > px - k { run = px - k }
+            let c = v & 15
+            for i in k..<(k + run) { out[i] = c }
+            k += run
+        }
+        guard k == px else { return nil }
+        return (out, w, h, mm, x0, y0)
+    }
     static func decode(_ data: Data) -> [UInt8]? {
         guard valid(data) else { return nil }
         let b = [UInt8](data)

@@ -777,6 +777,9 @@ extension BleLink: CBCentralManagerDelegate, CBPeripheralDelegate {
             if !buildingsSupported { buildingsSupported = true; MapFeeder.shared.onBuildingCapability() }
             return
         }
+        // 圆屏点地图切全览 / 回跟随：由固件通知，App 据此推概览图或恢复高精度块。
+        if s == "OV,1" { MapFeeder.shared.setOverview(true); return }
+        if s == "OV,0" { MapFeeder.shared.setOverview(false); return }
         let parts = s.split(separator: ",").map(String.init)
         if parts.first == "V",parts.count>=3 {
             screenBattery=Int(parts[1]).flatMap{(0...100).contains($0) ? $0:nil}
