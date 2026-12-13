@@ -107,6 +107,14 @@ final class MapFeeder: ObservableObject {
     private var overviewActive = false
     private var overviewBuilding = false
     private var overviewId = 0
+    /// 上次发出概览图的时刻。固件在未收到概览帧前会补发 OV,1，若每次调用都重新拼图，
+    /// 新块会把 BLE 队列里没传完的旧块顶掉（115 片传不完），固件永远不认为图已就位。
+    private var overviewSentAt = Date.distantPast
+    /// 固件已确认收到的概览图序号（K,5,id 回来才置位）。以确认为准，而不是以发出为准，
+    /// 否则一次丢片就会让这张图永远不再重试。
+    private var overviewDoneSeq = -999
+    private var overviewSentSeq = -999
+    private var overviewBuildStart = Date.distantPast
 
 
     private var enabled: Bool { Settings.shared.mapOn }
@@ -539,20 +547,63 @@ final class MapFeeder: ObservableObject {
 
     // MARK: - 全览概览图
 
-    /// 圆屏点地图切全览：固件通知 "OV,1"；回跟随："OV,0"。
+    /// 圆屏点地图切全览：固件通知 "OV,1"（可能带序号 "OV,1,<seq>"）；回跟随："OV,0"。
     /// 全览视野十几公里，2.4 km 的单块只占屏 15%×19%，所以由 App 拼一张覆盖整条
     /// 路线的低精度图（沿线离线块降采样），一次一整块发过去。
-    func setOverview(_ on: Bool) {
+    ///
+    /// 每次进入全览都重推一张：固件侧已做整图缓存，重复请求在圆屏上是瞬时的。
+    /// 只防两件事——拼图未完成（15 秒自愈）、上一块还在传（bulkPending）。
+    func setOverview(_ on: Bool, seq: Int) {
         overviewActive = on
-        if on { sendOverview() } else { sendChunk() }
+        // 回执给固件：日志里的 NAV TXT[] 会把它印出来，用于确认 OV 通知是否真的送达。
+        BleLink.shared.sendOnce(on ? "#OVR,1,\(seq)" : "#OVR,0")
+        guard on else { sendChunk(); return }
+        // 不做「按序号去重」：固件现在发裸 "OV,1"（seq 恒为 0），若按序号判「本次已完成」，
+        // 第二次进全览就会被永久跳过。改为只防「打断正在传的那一块」，其余每次都重推。
+        if overviewBuilding {
+            // 拼图卡住的自救：超过 15 秒强制复位，否则后续所有请求都会被挡在这里。
+            if Date().timeIntervalSince(overviewBuildStart) < 15 { ovTrace(3); return }
+            overviewBuilding = false
+        }
+        if BleLink.shared.bulkPending(type: Self.TYPE_OVERVIEW, id: overviewId) {
+            ovTrace(8)   // 上一块还没传完，等它；否则新块会把它从队列里顶掉
+            return
+        }
+        sendOverview(seq: seq)
     }
 
-    private func sendOverview() {
-        guard enabled, let f = frame, let maps = offlineMaps, !overviewBuilding else { return }
-        let nodes = maps.plan.nodes
-        guard nodes.count >= 1 else { return }
+    /// 固件回执 "K,5,<id>"：整块 1200² 已解全，本次全览完成。
+    func onOverviewAck(id: Int) {
+        guard id == overviewId else { return }
+        overviewDoneSeq = overviewSentSeq
+    }
+
+    /// 概览图失败原因回报（固件日志可见）：
+    /// 1 地图关闭 · 2 无坐标系 · 3 上一块还没拼完 · 4 没有可用的缓存块
+    /// 5 拼图返回空 · 6 已关闭地图 · 7 已退出全览 · 8 上一块还在传；0 表示已发出
+    private func ovTrace(_ code: Int) {
+        BleLink.shared.sendOnce("#OVF,\(code)")
+    }
+
+    private func sendOverview(seq: Int) {
+        guard enabled else { ovTrace(1); return }
+        guard let f = frame else { ovTrace(2); return }
+        guard !overviewBuilding else { ovTrace(3); return }
         let src = Settings.shared.mapSource, style = Settings.shared.theme
+        // 块来源：优先沿线准备流程的节点；它还没建好时用缓存目录里已读过的块中心兜底。
+        // 沿线下拉要整条路线跑完才建 offlineMaps，而全览可能在那之前就被点了。
+        var nodes = offlineMaps?.plan.nodes ?? []
+        if nodes.isEmpty {
+            nodes = RouteMapCache.shared.knownCenters(frame: f, source: src, style: style)
+                .map { RouteMapPlan.Node(x: $0.x, y: $0.y, distance: 0) }
+        }
+        guard !nodes.isEmpty else {
+            status = "全览概览图：还没有可用的离线底图块"
+            ovTrace(4)
+            return
+        }
         overviewBuilding = true
+        overviewBuildStart = Date()
         status = "正在拼接全览概览图…"
         worker.async {
             let result = MapOverview.build(frame: f, source: src, style: style, nodes: nodes,
@@ -562,12 +613,17 @@ final class MapFeeder: ObservableObject {
                 shouldCancel: { false })
             DispatchQueue.main.async {
                 self.overviewBuilding = false
-                guard let r = result, self.enabled, self.overviewActive else { return }
+                guard let r = result else { self.ovTrace(5); return }
+                guard self.enabled else { self.ovTrace(6); return }
+                guard self.overviewActive else { self.ovTrace(7); return }
                 self.overviewId = (self.overviewId + 1) & 0xFF
                 self.chunkInfo = "全览概览图 #\(self.overviewId)：覆盖 \(String(format: "%.1f", r.span / 1000)) km、" +
                     "\(r.blocks)/\(nodes.count) 块、\(r.mm) mm/px、\(r.bytes.count / 1024) KB"
                 MapPipelineTrace.event("overview-send", ["id": self.overviewId, "bytes": r.bytes.count,
                     "mm": r.mm, "blocks": r.blocks, "missing": r.missing])
+                self.overviewSentSeq = seq
+                self.overviewSentAt = Date()
+                self.ovTrace(0)
                 BleLink.shared.sendBulk(type: Self.TYPE_OVERVIEW, id: self.overviewId, data: r.bytes)
             }
         }

@@ -778,8 +778,14 @@ extension BleLink: CBCentralManagerDelegate, CBPeripheralDelegate {
             return
         }
         // 圆屏点地图切全览 / 回跟随：由固件通知，App 据此推概览图或恢复高精度块。
-        if s == "OV,1" { MapFeeder.shared.setOverview(true); return }
-        if s == "OV,0" { MapFeeder.shared.setOverview(false); return }
+        // 带序号：OV,1,<seq> —— 每次进入全览 seq 递增，App 只在没为本次全览发过图时重拼。
+        if s.hasPrefix("OV,") {
+            let f = s.split(separator: ",")
+            let on = f.count >= 2 && f[1] == "1"
+            let seq = f.count >= 3 ? (Int(f[2]) ?? 0) : 0
+            MapFeeder.shared.setOverview(on: on, seq: seq)
+            return
+        }
         let parts = s.split(separator: ",").map(String.init)
         if parts.first == "V",parts.count>=3 {
             screenBattery=Int(parts[1]).flatMap{(0...100).contains($0) ? $0:nil}
@@ -799,6 +805,9 @@ extension BleLink: CBCentralManagerDelegate, CBPeripheralDelegate {
         }
         if parts.first == "K", parts.count >= 3, let t = Int(parts[1]), let id = Int(parts[2]) {
             MapPipelineTrace.event("map-receipt",["type":t,"id":id])
+            // 概览图（type=5）的确认：固件只有把整块 1200² 解全才回执，
+            // App 以此判断「本次全览已完成」，不再因为丢片而无限重发。
+            if t == 5 { MapFeeder.shared.onOverviewAck(id: id); return }
             if t==3 {
                 if let result=mapMeter.finish(id:id,at:ProcessInfo.processInfo.systemUptime) {
                     MapPipelineTrace.event("map-wire-finished",["id":id,"bytes":result.bytes,"seconds":result.seconds,"rate":mapMeter.rate ?? 0])

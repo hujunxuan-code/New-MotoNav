@@ -153,6 +153,12 @@ final class RouteMapCache {
         }
         return nil
     }
+    /// 已读过的块中心（内存目录）。全览拼图在 offlineMaps 尚未就绪时用它兜底：
+    /// 只要本轮导航取过哪怕一块底图，这里就有坐标，不必等沿线下拉流程走完。
+    func knownCenters(frame: MapGeo.Frame, source: Int, style: Int) -> [(x: Double, y: Double)] {
+        lock.lock(); defer { lock.unlock() }
+        return (known[catalogKey(frame, source, style)] ?? []).map { (x: $0.x, y: $0.y) }
+    }
     /// Only inspect the in-memory catalog, never enumerate disk on GPS updates.
     func covering(frame:MapGeo.Frame,source:Int,style:Int,x:Double,y:Double,kmh:Int)->Hit? {
         lock.lock()
